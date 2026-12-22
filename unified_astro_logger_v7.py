@@ -332,23 +332,56 @@ class UnifiedAstroLogger:
         return {}
 
     # --- _get_time_sync_status ---
-    # Parses Windows time synchronization output for logging
+    # Parses Windows time synchronization output for logging. Fields ending in _sec are numbers in
+    # seconds; the others are text as reported by w32tm. A missing or unusual line never discards the rest.
     def _get_time_sync_status(self):
         try:
-            result = subprocess.run(['w32tm', '/query', '/status'], capture_output=True, text=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
-            data = {}
-            for line in result.stdout.strip().split('\n'):
-                if ':' in line:
-                    key, val = [s.strip() for s in line.split(':', 1)]
-                    key = key.lower().replace(' ', '_').replace('(', '').replace(')', '')
-                    if key == 'referenceid':
-                        key, val = 'source_ip', val.split('source IP:')[1].strip().replace(')', '')
-                    if key in ['stratum', 'last_successful_sync_time', 'source', 'source_ip', 'root_delay', 'root_dispersion']:
-                        data[f"time_{key}"] = val
-            return data
+            result = subprocess.run(['w32tm', '/query', '/status', '/verbose'], capture_output=True, text=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
         except Exception as e:
             logging.warning(f"Could not check time sync: {e}")
             return {'time_sync_error': str(e)}
+        if result.returncode != 0:
+            # w32tm explains the problem in its output (e.g., the Windows Time service is not running)
+            error_text = ' '.join(f"{result.stdout} {result.stderr}".split()) or f"w32tm exit code {result.returncode}"
+            logging.warning(f"Could not check time sync: {error_text}")
+            return {'time_sync_error': error_text}
+
+        report = {}
+        for line in result.stdout.splitlines():
+            key, separator, value = line.partition(':')
+            if separator:
+                report[key.strip().lower()] = value.strip()
+
+        data = {}
+        for label in ['stratum', 'root delay', 'root dispersion', 'last successful sync time', 'source',
+                      'leap indicator', 'state machine', 'last sync error']:
+            if label in report:
+                data[f"time_{label.replace(' ', '_')}"] = report[label]
+
+        # The reference ID holds an IP address only while synchronized to a network time server
+        ip_match = re.search(r'source IP:\s*([^)\s]+)', report.get('referenceid', ''))
+        if ip_match:
+            data['time_source_ip'] = ip_match.group(1)
+
+        for label, name in [('phase offset', 'time_phase_offset_sec'),
+                            ('root delay', 'time_root_delay_sec'),
+                            ('root dispersion', 'time_root_dispersion_sec'),
+                            ('time since last good sync time', 'time_since_last_sync_sec')]:
+            try:
+                data[name] = float(report[label].rstrip('s'))
+            except (KeyError, ValueError):
+                logging.debug(f"w32tm did not report a usable value for '{label}': {report.get(label)}")
+
+        # While unsynchronized, Windows can report zeros that would look like perfect timing, so omit them
+        if report.get('leap indicator', '').startswith('3') or report.get('stratum', '').startswith('0'):
+            data.pop('time_phase_offset_sec', None)
+        # Error bound as of the last sync: half the round trip to the reference clock plus its dispersion
+        elif 'time_root_delay_sec' in data and 'time_root_dispersion_sec' in data:
+            data['time_error_bound_sec'] = round(data['time_root_delay_sec'] / 2 + data['time_root_dispersion_sec'], 7)
+
+        if not data:
+            data['time_sync_error'] = "w32tm returned no recognizable status."
+        return data
 
     # --- _get_openweathermap_data ---
     # Collects current conditions from OpenWeatherMap based on observatory coordinates
