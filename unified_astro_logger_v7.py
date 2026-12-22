@@ -58,6 +58,7 @@ class UnifiedAstroLogger:
     # Loads configuration, initializes observatory helpers, and prepares log files for this session
     def __init__(self):
         self.pegasus_api_is_down = False
+        self.periodic_check_errors = {}  # Check name -> last error text, for checks currently failing
         self.shutdown_event = threading.Event()
         self.session_csv_lock = threading.Lock()
         self.focus_csv_lock = threading.Lock()
@@ -480,6 +481,23 @@ class UnifiedAstroLogger:
             details['fits_header_error'] = str(e)
         return details
 
+    # --- _run_periodic_check ---
+    # Runs one periodic check so that an unexpected error is logged and cannot stop the other checks.
+    # A repeating error is recorded in the session log once, and again when the check recovers.
+    def _run_periodic_check(self, name, check, *args):
+        try:
+            result = check(*args)
+        except Exception as e:
+            error_text = f"{type(e).__name__}: {e}"
+            logging.error(f"Periodic check '{name}' failed: {error_text}", exc_info=True)
+            if self.periodic_check_errors.get(name) != error_text:
+                self.periodic_check_errors[name] = error_text
+                self.log_session_event("PERIODIC_CHECK_FAIL", "ERROR", f"Periodic check '{name}' failed; other checks continue.", {"check": name, "error": error_text})
+            return {}
+        if self.periodic_check_errors.pop(name, None):
+            self.log_session_event("PERIODIC_CHECK_RECOVERED", "INFO", f"Periodic check '{name}' is working again.", {"check": name})
+        return result or {}
+
     # --- _periodic_logger_thread ---
     # Runs on an interval to capture environment telemetry and roof status updates
     def _periodic_logger_thread(self):
@@ -487,15 +505,15 @@ class UnifiedAstroLogger:
         logging.debug("Periodic logger thread started.")
         while not self.shutdown_event.wait(self.config["PERIODIC_LOG_INTERVAL_SEC"]):
             status_data = {}
-            status_data.update(self._get_pegasus_data())
-            status_data.update(self._get_boltwood_data())
-            status_data.update(self._get_time_sync_status())
-            status_data.update(self._get_openweathermap_data())
+            status_data.update(self._run_periodic_check("pegasus", self._get_pegasus_data))
+            status_data.update(self._run_periodic_check("boltwood", self._get_boltwood_data))
+            status_data.update(self._run_periodic_check("time_sync", self._get_time_sync_status))
+            status_data.update(self._run_periodic_check("openweathermap", self._get_openweathermap_data))
             if status_data:
-                self.log_session_event("PERIODIC_STATUS", "INFO", "Periodic environment & time check.", status_data)
+                self._run_periodic_check("status_row", self.log_session_event, "PERIODIC_STATUS", "INFO", "Periodic environment & time check.", status_data)
 
             # Check roof status on each periodic cycle
-            self._check_roof_status()
+            self._run_periodic_check("roof_status", self._check_roof_status)
 
         logging.debug("Periodic logger thread finished.")
 
