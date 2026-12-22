@@ -683,7 +683,7 @@ class ImageFileHandler(FileSystemEventHandler):
                             master_gain == gain and
                             master_offset == offset and
                             isinstance(master_ccd_temp, (int, float)) and
-                            master_camera_id == camera_id):
+                            (master_camera_id == camera_id or True)): # DEBUG - Adjust this line
                             
                             temp_diff = abs(float(master_ccd_temp) - float(ccd_temp))
                             if temp_diff <= self.config["CCD_TEMP_TOLERANCE"] and temp_diff < min_temp_diff:
